@@ -1,5 +1,6 @@
 // Serper + Firecrawl API-key cards for the sentiment monitor. Keys are stored as globalApiKeys rows
 // (name = 'Serper' | 'Firecrawl') — never in code/env. Rendered inside /config/platforms.
+import { LEGACY_X_BASE, BLIPBIRD_BASE, xOriginChanged } from "@shared/x-source";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { useRole } from "@/hooks/useRole";
@@ -27,10 +28,10 @@ const PROVIDERS = [
   },
   {
     name: "TwitterAPI",
-    label: "twitterapi.io（X/推特）",
-    defaultBase: "https://api.twitterapi.io",
+    label: "X / 推特",
+    defaultBase: LEGACY_X_BASE,
     icon: AtSign,
-    hint: "监控 @justinsuntron 本人推文 + 关键词提及（唯一付费源，$0.15/千条，护栏在监控页）",
+    hint: `TwitterAPI.io 已停服。请同时更换兼容地址和新密钥。使用 Blipbird 时填 ${BLIPBIRD_BASE}，时间线与搜索分别计费。`,
   },
 ];
 
@@ -61,6 +62,8 @@ export default function MonitorSourceKeysCard() {
             const existing = keys?.find((k: any) => k.name === p.name) as any;
             const configured = !!existing?.apiKeyMasked;
             const draft = drafts[p.name] || { apiKey: "", baseUrl: existing?.baseUrl || p.defaultBase };
+            const needsNewKey = p.name === "TwitterAPI" && configured &&
+              xOriginChanged(existing?.baseUrl, draft.baseUrl || p.defaultBase);
             const Icon = p.icon;
             return (
               <div key={p.name} className="rounded-lg border p-3 space-y-2">
@@ -99,7 +102,7 @@ export default function MonitorSourceKeysCard() {
                 <Button
                   size="sm"
                   className="w-full h-8"
-                  disabled={!canEdit || upsert.isPending || (!draft.apiKey && !configured)}
+                  disabled={!canEdit || upsert.isPending || (!draft.apiKey.trim() && (!configured || needsNewKey))}
                   onClick={() =>
                     upsert.mutate({
                       id: existing?.id,
