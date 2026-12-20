@@ -72,11 +72,17 @@ async function ensureTweets(): Promise<Tw[]> {
   const seen = new Set<string>();
   let pulled = 0;
   let searches = 0;
+  let minimumMicros = 0;
+  let isBlipbird: boolean;
+  try { isBlipbird = new URL(base).origin === BLIPBIRD_BASE; }
+  catch { log.warn("x: invalid endpoint — skipping"); return []; }
 
   // (1) 本人时间线 — kept in full (first-party).
   try {
     const j = await apiGet(base, "/twitter/user/last_tweets", { userName: OWN_HANDLE }, apiKey);
-    const tws: any[] = j?.data?.tweets || j?.tweets || [];
+    const tws: any[] = j?.data?.tweets ?? j?.tweets;
+    if (j?.status === "error" || j?.error || !Array.isArray(tws)) throw new Error("Invalid timeline page");
+    if (isBlipbird) minimumMicros += budget.xMinimumMicros(tws.length, false);
     pulled += tws.length;
     for (const t of tws.slice(0, OWN_MAX)) {
       const w = toTw(t, true);
@@ -88,9 +94,13 @@ async function ensureTweets(): Promise<Tw[]> {
   for (const q of SEARCH_QUERIES) {
     try {
       const j = await apiGet(base, "/twitter/tweet/advanced_search", { query: `${q} since_time:${since}`, queryType: "Top", cursor: "" }, apiKey);
-      const tws: any[] = j?.tweets || [];
+      const tws: any[] = j?.tweets;
+      if (j?.status === "error" || j?.error || !Array.isArray(tws)) throw new Error("Invalid search page");
       pulled += tws.length;
-      if (new URL(base).origin === BLIPBIRD_BASE) searches += tws.length;
+      if (isBlipbird) {
+        searches += tws.length;
+        minimumMicros += budget.xMinimumMicros(tws.length, true);
+      }
       for (const t of tws.slice(0, SEARCH_PER_QUERY)) {
         if (engagement(t) < minEng) continue; // residual 0-engagement spam
         const w = toTw(t, false);
@@ -99,11 +109,11 @@ async function ensureTweets(): Promise<Tw[]> {
     } catch (e: any) { log.warn(`x: search "${q.slice(0, 20)}" failed: ${String(e?.message || e).slice(0, 100)}`); }
   }
 
-  budget.addXUsage(pulled, searches); // count whole pages before filtering
+  budget.addXUsage(pulled, searches, minimumMicros); // count whole pages before filtering
   // Founder timeline was pushed first, so the cap keeps @justinsuntron before trimming mentions.
   const kept = out.slice(0, MAX_KEEP_PER_CYCLE);
   cache = { at: Date.now(), tweets: kept };
-  log.info(`x: pulled ${pulled} tweets → kept ${kept.length}/${out.length} (own ${kept.filter((w) => w.own).length} + mentions ${kept.filter((w) => !w.own).length}), cost ~$${budget.estimateXCost(pulled, searches).toFixed(4)}`);
+  log.info(`x: pulled ${pulled} tweets → kept ${kept.length}/${out.length} (own ${kept.filter((w) => w.own).length} + mentions ${kept.filter((w) => !w.own).length}), cost ~$${budget.estimateXCost(pulled, searches, minimumMicros).toFixed(6)}`);
   return kept;
 }
 

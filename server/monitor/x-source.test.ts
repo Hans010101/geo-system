@@ -53,5 +53,21 @@ it("sends only the selected key and charges each whole page once before filterin
   }
   const usage = (await readBudget()).x;
   expect(usage.used).toBe(3);
-  expect(usage.usdPerTweet).toBeCloseTo(0.00025, 8);
+  expect(usage.estUsd).toBeCloseTo(0.0008, 8);
+  expect(usage.usdPerTweet).toBeCloseTo(0.0008 / 3, 8);
+});
+
+it("persists empty page minimums without consuming tweet limits or charging failed pages", async () => {
+  stored.clear();
+  __resetXCache();
+  await beginCycle();
+  vi.mocked(fetchWithTimeout)
+    .mockResolvedValueOnce(Response.json({ data: { tweets: [] } }))
+    .mockResolvedValueOnce(Response.json({ tweets: [] }))
+    .mockResolvedValueOnce(Response.json({ status: "error", tweets: [] }));
+  await xSource.search("TRON");
+  await beginCycle();
+  expect((await readBudget()).x).toMatchObject({ used: 0, estUsd: 0.0005 });
+  stored.set("monitor_counters_month", "2000-01");
+  expect((await readBudget()).x).toMatchObject({ used: 0, estUsd: 0 });
 });
