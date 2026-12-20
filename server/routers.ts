@@ -13,6 +13,7 @@ import { dispatchNotification } from "./_core/notification";
 import { getEmailAlertConfig, setEmailAlertConfig, sendEmailAlert, buildAlertEmailHtml } from "./monitor/email-alert";
 import { formatAlertMessage, formatBatchSummary } from "./_core/senders/templates";
 import { runMonitorCycle, reanalyzeArticle, type MonitorCycleResult } from "./monitor/pipeline";
+import { xOriginChanged } from "../shared/x-source";
 import * as monitorBudget from "./monitor/budget";
 import { getCookieStatus } from "./monitor/sources/binance-cookie";
 import { getPushConfig, setPushConfig } from "./monitor/notify";
@@ -1646,6 +1647,11 @@ const globalApiKeysRouter = router({
       if (input.id) {
         const existing = await db.listGlobalApiKeys().then(keys => keys.find(k => k.id === input.id));
         if (existing) {
+          if ((existing.name === "TwitterAPI" || input.name === "TwitterAPI") &&
+              xOriginChanged(existing.baseUrl, input.baseUrl) &&
+              (!input.apiKey?.trim() || input.apiKey.trim() === existing.apiKey?.trim())) {
+            throw new Error("更换 X 数据源地址时，请同时填写新服务的 API Key");
+          }
           if (!input.apiKey) input.apiKey = existing.apiKey;
           if (!input.baseUrl) input.baseUrl = existing.baseUrl;
         }

@@ -12,13 +12,24 @@ const KEYS = {
   firecrawlUsed: "monitor_firecrawl_used_this_month",
   serperUsed: "monitor_serper_used_this_month",
   xUsed: "monitor_x_used_this_month",
+  xSearch: "monitor_x_blipbird_search_this_month",
+  xMinimumMicros: "monitor_x_blipbird_minimum_micros_this_month",
   month: "monitor_counters_month",
 };
 export const DEFAULTS = { firecrawlLimit: 800, serperLimit: 2000, xLimit: 20000, maxPerCycle: 50 };
 // Firecrawl scrape = 1 credit/page. Rough USD conversion for cost accounting (Hobby $16 / ~19k credits).
 export const FIRECRAWL_USD_PER_CREDIT = 0.00083;
-// twitterapi.io: $0.15 / 1000 tweets. Default cap 20000 tweets/month ≈ $3/mo.
+// Preserve the previous estimate for historical records and other hosts.
 export const X_USD_PER_TWEET = 0.00015;
+const BLIPBIRD_SEARCH_USD = 0.00030;
+// Store the gap to each page minimum as integer microdollars, separately from tweet limits.
+export function xMinimumMicros(count: number, search: boolean) {
+  const rate = search ? BLIPBIRD_SEARCH_USD : X_USD_PER_TWEET;
+  return Math.max(0, (search ? 300 : 200) - Math.round(count * rate * 1_000_000));
+}
+export function estimateXCost(total: number, searches: number, minimumMicros = 0) {
+  return total * X_USD_PER_TWEET + searches * (BLIPBIRD_SEARCH_USD - X_USD_PER_TWEET) + minimumMicros / 1_000_000;
+}
 
 // Live in-memory snapshot for the current cycle (populated by beginCycle()).
 let live = {
@@ -26,6 +37,8 @@ let live = {
   firecrawlUsed: 0,
   serperUsed: 0,
   xUsed: 0,
+  xSearch: 0,
+  xMinimumMicros: 0,
   firecrawlLimit: DEFAULTS.firecrawlLimit,
   serperLimit: DEFAULTS.serperLimit,
   xLimit: DEFAULTS.xLimit,
@@ -53,6 +66,8 @@ async function ensureMonth(): Promise<{ firecrawlUsed: number; serperUsed: numbe
     await db.setSysConfig(KEYS.firecrawlUsed, "0");
     await db.setSysConfig(KEYS.serperUsed, "0");
     await db.setSysConfig(KEYS.xUsed, "0");
+    await db.setSysConfig(KEYS.xSearch, "0");
+    await db.setSysConfig(KEYS.xMinimumMicros, "0");
     await db.setSysConfig(KEYS.month, cur);
     log.info(`Monitor budget counters reset for ${cur}`);
     return { firecrawlUsed: 0, serperUsed: 0, xUsed: 0 };
@@ -68,6 +83,8 @@ export async function beginCycle(): Promise<void> {
     firecrawlUsed,
     serperUsed,
     xUsed,
+    xSearch: await num(KEYS.xSearch, 0),
+    xMinimumMicros: await num(KEYS.xMinimumMicros, 0),
     firecrawlLimit: await num(KEYS.firecrawlLimit, DEFAULTS.firecrawlLimit),
     serperLimit: await num(KEYS.serperLimit, DEFAULTS.serperLimit),
     xLimit: await num(KEYS.xLimit, DEFAULTS.xLimit),
@@ -100,9 +117,17 @@ export function tryConsumeSerper(): boolean {
 export function hasXBudget(): boolean {
   return live.xUsed < live.xLimit;
 }
-export function addXUsage(tweets: number): void {
+export function addXUsage(tweets: number, searches = 0, minimumMicros = 0): void {
+  if (minimumMicros > 0) {
+    live.xMinimumMicros += minimumMicros;
+    db.setSysConfig(KEYS.xMinimumMicros, String(live.xMinimumMicros)).catch(() => {});
+  }
   if (tweets <= 0) return;
   live.xUsed += tweets;
+  if (searches > 0) {
+    live.xSearch += searches;
+    db.setSysConfig(KEYS.xSearch, String(live.xSearch)).catch(() => {});
+  }
   db.setSysConfig(KEYS.xUsed, String(live.xUsed)).catch(() => {});
 }
 
@@ -114,11 +139,12 @@ export function maxArticlesPerCycle(): number {
 export async function readBudget() {
   const { firecrawlUsed, serperUsed, xUsed } = await ensureMonth();
   const xLimit = await num(KEYS.xLimit, DEFAULTS.xLimit);
+  const estUsd = estimateXCost(xUsed, await num(KEYS.xSearch, 0), await num(KEYS.xMinimumMicros, 0));
   return {
     month: currentMonth(),
     firecrawl: { used: firecrawlUsed, limit: await num(KEYS.firecrawlLimit, DEFAULTS.firecrawlLimit) },
     serper: { used: serperUsed, limit: await num(KEYS.serperLimit, DEFAULTS.serperLimit) },
-    x: { used: xUsed, limit: xLimit, usdPerTweet: X_USD_PER_TWEET, estUsd: +(xUsed * X_USD_PER_TWEET).toFixed(4) },
+    x: { used: xUsed, limit: xLimit, usdPerTweet: xUsed ? estUsd / xUsed : X_USD_PER_TWEET, estUsd: +estUsd.toFixed(6) },
     maxArticlesPerCycle: await num(KEYS.maxPerCycle, DEFAULTS.maxPerCycle),
   };
 }

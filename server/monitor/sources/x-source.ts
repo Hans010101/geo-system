@@ -1,16 +1,16 @@
-// X (Twitter) via twitterapi.io — the ONLY paid source. Two streams, pulled ONCE per cycle (cached,
+// X (Twitter) via a configured REST endpoint — the ONLY paid source. Two streams, pulled ONCE per cycle (cached,
 // like RSS/telegram), then search(keyword) filters the pool locally:
 //   (1) @justinsuntron 本人时间线 (last_tweets) — first-party, clean, always kept (attributed to the person).
 //   (2) 关键词提及 (advanced_search) — where negative 舆情 lives, BUT raw "Latest" is a spam firehose
 //       (0-engagement shill posts + 赌博垃圾 stuffing "波场官方"). Validated 2026-07-04: queryType="Top"
 //       (X's own engagement ranking) cuts ~90% of it; a light engagement floor removes the residual.
-// Cost: $0.15/1000 tweets, budget-gated via budget.hasXBudget()/addXUsage() (monitor_x_monthly_limit).
+// Cost depends on the endpoint. Tweet count is budget-gated via budget.hasXBudget()/addXUsage() (monitor_x_monthly_limit).
 import * as db from "../../db";
 import * as budget from "../budget";
 import { log, keywordMatchesText, fetchWithTimeout } from "../util";
 import type { SocialSource, DiscoveredPost, SearchOpts } from "./types";
 
-const BASE_DEFAULT = "https://api.twitterapi.io";
+import { BLIPBIRD_BASE, LEGACY_X_BASE } from "../../../shared/x-source";
 const OWN_HANDLE = "justinsuntron"; // 孙宇晨本人主账号
 // advanced_search supports OR + since_time. SPLIT into a Chinese and an English query (not one combined):
 // a single Top-ranked OR query is dominated by higher-engagement English crypto-Twitter and buries the
@@ -40,14 +40,14 @@ async function getCfg(): Promise<{ apiKey: string | null; base: string; minEng: 
   const minEng = raw == null || raw === "" ? DEFAULT_MIN_ENGAGEMENT : parseInt(raw, 10);
   return {
     apiKey: key?.apiKey || null,
-    base: (key?.baseUrl || BASE_DEFAULT).replace(/\/$/, ""),
+    base: (key?.baseUrl || LEGACY_X_BASE).replace(/\/$/, ""),
     minEng: Number.isNaN(minEng) ? DEFAULT_MIN_ENGAGEMENT : minEng,
   };
 }
 
 async function apiGet(base: string, path: string, params: Record<string, string>, apiKey: string): Promise<any> {
   const qs = new URLSearchParams(params).toString();
-  const resp = await fetchWithTimeout(`${base}${path}?${qs}`, { headers: { "X-API-Key": apiKey } }, 20000);
+  const resp = await fetchWithTimeout(`${base}${path}?${qs}`, { headers: { "X-API-Key": apiKey }, redirect: "error" }, 20000);
   if (!resp.ok) throw new Error(`x ${path} HTTP ${resp.status}`);
   return resp.json();
 }
@@ -71,11 +71,18 @@ async function ensureTweets(): Promise<Tw[]> {
   const out: Tw[] = [];
   const seen = new Set<string>();
   let pulled = 0;
+  let searches = 0;
+  let minimumMicros = 0;
+  let isBlipbird: boolean;
+  try { isBlipbird = new URL(base).origin === BLIPBIRD_BASE; }
+  catch { log.warn("x: invalid endpoint — skipping"); return []; }
 
   // (1) 本人时间线 — kept in full (first-party).
   try {
     const j = await apiGet(base, "/twitter/user/last_tweets", { userName: OWN_HANDLE }, apiKey);
-    const tws: any[] = j?.data?.tweets || j?.tweets || [];
+    const tws: any[] = j?.data?.tweets ?? j?.tweets;
+    if (j?.status === "error" || j?.error || !Array.isArray(tws)) throw new Error("Invalid timeline page");
+    if (isBlipbird) minimumMicros += budget.xMinimumMicros(tws.length, false);
     pulled += tws.length;
     for (const t of tws.slice(0, OWN_MAX)) {
       const w = toTw(t, true);
@@ -87,8 +94,13 @@ async function ensureTweets(): Promise<Tw[]> {
   for (const q of SEARCH_QUERIES) {
     try {
       const j = await apiGet(base, "/twitter/tweet/advanced_search", { query: `${q} since_time:${since}`, queryType: "Top", cursor: "" }, apiKey);
-      const tws: any[] = j?.tweets || [];
+      const tws: any[] = j?.tweets;
+      if (j?.status === "error" || j?.error || !Array.isArray(tws)) throw new Error("Invalid search page");
       pulled += tws.length;
+      if (isBlipbird) {
+        searches += tws.length;
+        minimumMicros += budget.xMinimumMicros(tws.length, true);
+      }
       for (const t of tws.slice(0, SEARCH_PER_QUERY)) {
         if (engagement(t) < minEng) continue; // residual 0-engagement spam
         const w = toTw(t, false);
@@ -97,11 +109,11 @@ async function ensureTweets(): Promise<Tw[]> {
     } catch (e: any) { log.warn(`x: search "${q.slice(0, 20)}" failed: ${String(e?.message || e).slice(0, 100)}`); }
   }
 
-  budget.addXUsage(pulled); // record tweets billed (whole pages) — cost = pulled × $0.00015
+  budget.addXUsage(pulled, searches, minimumMicros); // count whole pages before filtering
   // Founder timeline was pushed first, so the cap keeps @justinsuntron before trimming mentions.
   const kept = out.slice(0, MAX_KEEP_PER_CYCLE);
   cache = { at: Date.now(), tweets: kept };
-  log.info(`x: pulled ${pulled} tweets → kept ${kept.length}/${out.length} (own ${kept.filter((w) => w.own).length} + mentions ${kept.filter((w) => !w.own).length}), cost ~$${(pulled * budget.X_USD_PER_TWEET).toFixed(4)}`);
+  log.info(`x: pulled ${pulled} tweets → kept ${kept.length}/${out.length} (own ${kept.filter((w) => w.own).length} + mentions ${kept.filter((w) => !w.own).length}), cost ~$${budget.estimateXCost(pulled, searches, minimumMicros).toFixed(6)}`);
   return kept;
 }
 
